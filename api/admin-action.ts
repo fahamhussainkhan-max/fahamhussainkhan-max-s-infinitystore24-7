@@ -2,27 +2,27 @@
 import crypto from 'node:crypto';
 
 /**
- * Vercel Serverless & Vite Dev API Route: /api/admin-action
+ * Vercel Serverless & Vite Dev/Preview API Route: /api/admin-action
  * Handles all privileged InfinityStore Admin & Management Panel operations strictly
  * server-side using SUPABASE_SERVICE_ROLE_KEY and ADMIN_BOOTSTRAP_SECRET
  * (never exposed to browser bundles).
  *
- * Required Server Environment Variables (NO VITE_ prefix):
- * - SUPABASE_URL
+ * Server Environment Variables (NO VITE_ prefix):
+ * - SUPABASE_URL (or fallback VITE_SUPABASE_URL on server)
  * - SUPABASE_SERVICE_ROLE_KEY
  * - ADMIN_BOOTSTRAP_SECRET (passphrase used to unlock Admin & Management panels)
  * - WHATSAPP_WEBHOOK_SECRET (optional: incoming WhatsApp verification webhooks)
  * - ADMIN_BOOTSTRAP_EMAILS (optional: comma-separated allowlist for Supabase Auth admins)
  */
 
-interface ServerlessRequest {
+export interface ServerlessRequest {
   method?: string;
   headers: Record<string, string | string[] | undefined>;
   body?: any;
   query?: Record<string, string | string[] | undefined>;
 }
 
-interface ServerlessResponse {
+export interface ServerlessResponse {
   status: (code: number) => ServerlessResponse;
   json: (data: any) => void;
   setHeader: (name: string, value: string) => void;
@@ -30,6 +30,8 @@ interface ServerlessResponse {
 }
 
 type AdminAction =
+  | 'auth_config'
+  | 'claim_admin'
   | 'unlock_admin'
   | 'verify_admin'
   | 'get_dashboard_metrics'
@@ -58,7 +60,14 @@ interface AdminSessionIdentity {
 }
 
 const TOKEN_PREFIX = 'inf_adm_v1.';
-const SESSION_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours short-lived signed session token
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7-day signed admin session token
+
+// In-memory runtime signing fallback (generated once per server process if no env secret exists)
+const EPHEMERAL_RUNTIME_KEY = crypto.randomBytes(32).toString('hex');
+
+// First-run claimed admin password hash (scrypt$<saltHex>$<hashHex>) when ADMIN_BOOTSTRAP_SECRET is unset
+let inMemoryClaimedPasscodeHash: string | null = null;
+const CLAIMED_HASH_ROW_ID = 'admin_passcode_hash';
 
 const ALLOWED_ORDER_STATUSES = new Set([
   'Pending',
@@ -89,6 +98,24 @@ function sanitizeServerText(input: unknown, maxLen: number = 300): string {
     .slice(0, maxLen);
 }
 
+/**
+ * Validates and sanitizes product image URLs.
+ * Allows https://, http://, relative / paths, and safe raster data:image/* base64 strings
+ * while strictly blocking svg+xml, javascript:, and HTML injection.
+ */
+function sanitizeImageUrl(input: unknown): string {
+  if (typeof input !== 'string') return '';
+  const trimmed = input.trim();
+  if (!trimmed) return '';
+  if (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(trimmed)) {
+    return trimmed.replace(/\s+/g, '').slice(0, 6 * 1024 * 1024);
+  }
+  if (/^(?:https?:\/\/|\/)/i.test(trimmed)) {
+    return trimmed.replace(/[\u0000-\u001F\u007F<>"]/g, '').slice(0, 2048);
+  }
+  return '';
+}
+
 function getHeaderValue(
   headers: Record<string, string | string[] | undefined>,
   name: string
@@ -104,21 +131,98 @@ function timingSafeEquals(a: string, b: string): boolean {
   return crypto.timingSafeEqual(hashA, hashB) && a.length === b.length;
 }
 
+function hashPassphraseScrypt(passphrase: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(passphrase, salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+function verifyPassphraseScrypt(passphrase: string, storedHash: string): boolean {
+  const parts = storedHash.split('$');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const [, salt, expectedHex] = parts;
+  if (!salt || !expectedHex) return false;
+  try {
+    const derived = crypto.scryptSync(passphrase, salt, 64);
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
 function getAdminBootstrapSecret(): string {
-  return (process.env.ADMIN_BOOTSTRAP_SECRET || '').trim();
+  return (process.env.ADMIN_BOOTSTRAP_SECRET || process.env.ADMIN_PASSPHRASE || '').trim();
+}
+
+function normalizeSupabaseOrigin(raw: string): string {
+  const trimmed = raw.trim().replace(/^["']|["']$/g, '');
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed.startsWith('http') ? trimmed : `https://${trimmed}`);
+    if (parsed.hostname === 'supabase.com' || parsed.hostname === 'app.supabase.com') {
+      const m = parsed.pathname.match(/\/project\/([a-z0-9]+)/i);
+      if (m?.[1]) return `https://${m[1]}.supabase.co`;
+    }
+    return parsed.origin;
+  } catch {
+    return trimmed.replace(/\/+$/, '');
+  }
+}
+
+function hasServerSupabaseServiceConfig(): boolean {
+  const supabaseUrl = normalizeSupabaseOrigin(
+    process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || ''
+  );
+  const serviceRoleKey = (
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.SUPABASE_SECRET_KEY ||
+    ''
+  ).trim();
+  return Boolean(supabaseUrl.startsWith('http') && serviceRoleKey);
+}
+
+function getServerSupabaseConfig() {
+  const supabaseUrl = normalizeSupabaseOrigin(
+    process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || ''
+  );
+  const serviceRoleKey = (
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.SUPABASE_SECRET_KEY ||
+    ''
+  ).trim();
+
+  if (!supabaseUrl || !supabaseUrl.startsWith('http')) {
+    throw Object.assign(
+      new Error('Backend configuration error: SUPABASE_URL is missing on the server.'),
+      { statusCode: 503 }
+    );
+  }
+  if (!serviceRoleKey) {
+    throw Object.assign(
+      new Error(
+        'Backend configuration error: SUPABASE_SERVICE_ROLE_KEY is missing on the server.'
+      ),
+      { statusCode: 503 }
+    );
+  }
+
+  return { supabaseUrl, serviceRoleKey };
 }
 
 function getTokenSigningKey(): string {
   const bootstrapSecret = getAdminBootstrapSecret();
-  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
-  const material = `${bootstrapSecret}|${serviceRoleKey}|infinity_store_admin_session_v1`;
-  if (!bootstrapSecret && !serviceRoleKey) {
-    throw Object.assign(
-      new Error('Server signing secret is not configured (set ADMIN_BOOTSTRAP_SECRET).'),
-      { statusCode: 503 }
-    );
-  }
-  return crypto.createHash('sha256').update(material).digest('hex');
+  const serviceRoleKey = (
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.SUPABASE_SECRET_KEY ||
+    ''
+  ).trim();
+  const seed = bootstrapSecret || serviceRoleKey || EPHEMERAL_RUNTIME_KEY;
+  return crypto
+    .createHash('sha256')
+    .update(`${seed}|${bootstrapSecret}|${serviceRoleKey}`)
+    .digest('hex');
 }
 
 function signAdminSessionToken(identity: {
@@ -191,30 +295,6 @@ function verifySignedAdminSessionToken(token: string): AdminSessionIdentity | nu
   }
 }
 
-function getServerSupabaseConfig() {
-  const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '')
-    .trim()
-    .replace(/\/$/, '');
-  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
-
-  if (!supabaseUrl || !supabaseUrl.startsWith('http')) {
-    throw Object.assign(
-      new Error('Backend configuration error: SUPABASE_URL is missing on the server.'),
-      { statusCode: 503 }
-    );
-  }
-  if (!serviceRoleKey) {
-    throw Object.assign(
-      new Error(
-        'Backend configuration error: SUPABASE_SERVICE_ROLE_KEY is missing on the server.'
-      ),
-      { statusCode: 503 }
-    );
-  }
-
-  return { supabaseUrl, serviceRoleKey };
-}
-
 function formatSupabaseError(resData: any, fallback: string): string {
   if (!resData) return fallback;
   if (typeof resData === 'string') return resData.slice(0, 220) || fallback;
@@ -225,6 +305,39 @@ function formatSupabaseError(resData: any, fallback: string): string {
   return fallback;
 }
 
+function isJwtLikeKey(key: string): boolean {
+  return key.startsWith('eyJ') && key.split('.').length === 3;
+}
+
+function buildSupabaseServiceHeaders(
+  serviceRoleKey: string,
+  extraHeaders?: HeadersInit
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    apikey: serviceRoleKey,
+  };
+  // Legacy Supabase JWT service_role keys require Authorization: Bearer <jwt>.
+  // New opaque Supabase secret keys (sb_secret_...) must use apikey ONLY (Bearer causes PGRST301).
+  if (isJwtLikeKey(serviceRoleKey)) {
+    headers.Authorization = `Bearer ${serviceRoleKey}`;
+  }
+  if (extraHeaders) {
+    if (extraHeaders instanceof Headers) {
+      extraHeaders.forEach((v, k) => {
+        headers[k] = v;
+      });
+    } else if (Array.isArray(extraHeaders)) {
+      for (const [k, v] of extraHeaders) {
+        headers[k] = v;
+      }
+    } else {
+      Object.assign(headers, extraHeaders);
+    }
+  }
+  return headers;
+}
+
 async function supabaseServiceFetch(
   path: string,
   options: RequestInit = {}
@@ -232,12 +345,7 @@ async function supabaseServiceFetch(
   const { supabaseUrl, serviceRoleKey } = getServerSupabaseConfig();
   const res = await fetch(`${supabaseUrl}${path}`, {
     ...options,
-    headers: {
-      'Content-Type': 'application/json',
-      apikey: serviceRoleKey,
-      Authorization: `Bearer ${serviceRoleKey}`,
-      ...(options.headers || {}),
-    },
+    headers: buildSupabaseServiceHeaders(serviceRoleKey, options.headers),
   });
 
   const text = await res.text();
@@ -250,8 +358,146 @@ async function supabaseServiceFetch(
   return { ok: res.ok, status: res.status, data };
 }
 
+/**
+ * Loads the server-side claimed scrypt passcode hash (if ADMIN_BOOTSTRAP_SECRET is unset).
+ * Checks memory first, then reads from the private service-role-only `admin_runtime_config`
+ * table (never from publicly readable tables) so it never leaks to anon clients.
+ */
+async function getClaimedPasscodeHash(): Promise<string | null> {
+  if (inMemoryClaimedPasscodeHash) return inMemoryClaimedPasscodeHash;
+  if (!hasServerSupabaseServiceConfig()) return null;
+
+  try {
+    const res = await supabaseServiceFetch(
+      `/rest/v1/admin_runtime_config?select=config_value&config_key=eq.${encodeURIComponent(CLAIMED_HASH_ROW_ID)}&limit=1`
+    );
+    if (res.ok && Array.isArray(res.data) && res.data[0]?.config_value) {
+      const candidate = String(res.data[0].config_value);
+      if (candidate.startsWith('scrypt$')) {
+        inMemoryClaimedPasscodeHash = candidate;
+        return candidate;
+      }
+    }
+  } catch {
+    // Ignore if admin_runtime_config table has not been created yet
+  }
+  return null;
+}
+
+async function saveClaimedPasscodeHash(scryptHash: string): Promise<void> {
+  inMemoryClaimedPasscodeHash = scryptHash;
+  if (!hasServerSupabaseServiceConfig()) return;
+
+  try {
+    await supabaseServiceFetch('/rest/v1/admin_runtime_config?on_conflict=config_key', {
+      method: 'POST',
+      headers: { Prefer: 'resolution=merge-duplicates' },
+      body: JSON.stringify([
+        {
+          config_key: CLAIMED_HASH_ROW_ID,
+          config_value: scryptHash,
+          updated_at: new Date().toISOString(),
+        },
+      ]),
+    });
+  } catch {
+    // In-memory cache remains authoritative for this runtime if table is not created yet
+  }
+}
+
+/**
+ * Extracts a missing/unknown column name from PostgREST (PGRST204) or Postgres (42703) error responses.
+ */
+function extractMissingColumnName(resData: any): string | null {
+  const msg = String(resData?.message || resData?.details || resData?.hint || '');
+  if (!msg) return null;
+
+  // PostgREST schema cache error: "Could not find the 'title' column of 'products' in the schema cache"
+  const pgrstMatch = msg.match(/Could not find the '([^']+)' column/i);
+  if (pgrstMatch?.[1]) return pgrstMatch[1];
+
+  // Postgres undefined column: column "stock_quantity" of relation "products" does not exist
+  const pgMatch = msg.match(/column "([^"]+)"(?: of relation "[^"]+")? does not exist/i);
+  if (pgMatch?.[1]) return pgMatch[1];
+
+  // Single-quoted column fallback
+  const sqMatch = msg.match(/column '([^']+)'/i);
+  if (sqMatch?.[1]) return sqMatch[1];
+
+  return null;
+}
+
+/**
+ * Resilient PostgREST write helper:
+ * Automatically strips any optional column that doesn't exist in the active Supabase table schema
+ * (PGRST204 / 42703) and injects a UUID `id` if the table requires a non-null `id` (23502).
+ */
+async function mutateTableResilient(
+  path: string,
+  method: 'POST' | 'PATCH',
+  initialPayload: Record<string, any>
+): Promise<{ ok: boolean; status: number; data: any }> {
+  const payload: Record<string, any> = {};
+  for (const [k, v] of Object.entries(initialPayload)) {
+    if (v !== undefined) payload[k] = v;
+  }
+
+  let lastRes: { ok: boolean; status: number; data: any } = {
+    ok: false,
+    status: 500,
+    data: { message: 'No mutation attempted' },
+  };
+
+  for (let attempt = 0; attempt < 14; attempt++) {
+    if (Object.keys(payload).length === 0) break;
+
+    lastRes = await supabaseServiceFetch(path, {
+      method,
+      headers: { Prefer: 'return=representation' },
+      body: JSON.stringify(method === 'POST' ? [payload] : payload),
+    });
+
+    if (lastRes.ok) return lastRes;
+
+    const errCode = String(lastRes.data?.code || '');
+    const errMsg = String(lastRes.data?.message || '');
+
+    // 1. Missing column in PostgREST schema cache or Postgres table -> strip and retry
+    const missingCol = extractMissingColumnName(lastRes.data);
+    if (missingCol && Object.prototype.hasOwnProperty.call(payload, missingCol)) {
+      delete payload[missingCol];
+      continue;
+    }
+
+    // 2. If table has no DEFAULT on `id` primary key (23502 not_null_violation), generate UUID
+    if (
+      method === 'POST' &&
+      errCode === '23502' &&
+      /\bid\b/i.test(errMsg) &&
+      !payload.id
+    ) {
+      payload.id = crypto.randomUUID();
+      continue;
+    }
+
+    // 3. Fallback strip for known alias columns if generic column error occurred
+    if (errCode === 'PGRST204' || errCode === '42703') {
+      const aliasCols = ['title', 'stock_quantity', 'image_url', 'updated_at', 'is_active'];
+      const toRemove = aliasCols.find((col) => Object.prototype.hasOwnProperty.call(payload, col));
+      if (toRemove) {
+        delete payload[toRemove];
+        continue;
+      }
+    }
+
+    break;
+  }
+
+  return lastRes;
+}
+
 async function fetchOrdersWithItems(limit: number): Promise<any[]> {
-  // Primary query: embedded PostgREST relation
+  // Primary query: embedded PostgREST relation ordered by created_at
   const embeddedRes = await supabaseServiceFetch(
     `/rest/v1/orders?select=*,order_items(*)&order=created_at.desc&limit=${limit}`
   );
@@ -260,10 +506,15 @@ async function fetchOrdersWithItems(limit: number): Promise<any[]> {
     return embeddedRes.data;
   }
 
-  // Fallback if foreign key relationship is absent or named differently in PostgREST schema cache
-  const ordersOnlyRes = await supabaseServiceFetch(
+  // Fallback 1: query orders directly ordered by created_at
+  let ordersOnlyRes = await supabaseServiceFetch(
     `/rest/v1/orders?select=*&order=created_at.desc&limit=${limit}`
   );
+
+  // Fallback 2: if created_at column is missing, fetch without order param and sort in JS
+  if (!ordersOnlyRes.ok) {
+    ordersOnlyRes = await supabaseServiceFetch(`/rest/v1/orders?select=*&limit=${limit}`);
+  }
 
   if (!ordersOnlyRes.ok) {
     throw Object.assign(
@@ -272,7 +523,13 @@ async function fetchOrdersWithItems(limit: number): Promise<any[]> {
     );
   }
 
-  const orders = Array.isArray(ordersOnlyRes.data) ? ordersOnlyRes.data : [];
+  const orders = Array.isArray(ordersOnlyRes.data) ? [...ordersOnlyRes.data] : [];
+  orders.sort((a, b) => {
+    const tA = new Date(a?.created_at || 0).getTime();
+    const tB = new Date(b?.created_at || 0).getTime();
+    return tB - tA;
+  });
+
   if (orders.length === 0) return [];
 
   const itemsRes = await supabaseServiceFetch(
@@ -297,23 +554,43 @@ async function fetchOrdersWithItems(limit: number): Promise<any[]> {
   return orders;
 }
 
+async function fetchAllProductsResilient(): Promise<any[]> {
+  let prodRes = await supabaseServiceFetch('/rest/v1/products?select=*&order=created_at.desc');
+  if (!prodRes.ok) {
+    prodRes = await supabaseServiceFetch('/rest/v1/products?select=*');
+  }
+  if (!prodRes.ok) {
+    throw Object.assign(
+      new Error(formatSupabaseError(prodRes.data, 'Failed to load products catalog')),
+      { statusCode: prodRes.status >= 400 ? prodRes.status : 500 }
+    );
+  }
+  const products = Array.isArray(prodRes.data) ? [...prodRes.data] : [];
+  products.sort((a, b) => {
+    const tA = new Date(a?.created_at || 0).getTime();
+    const tB = new Date(b?.created_at || 0).getTime();
+    return tB - tA;
+  });
+  return products;
+}
+
 async function authenticateAdminRequest(req: ServerlessRequest): Promise<AdminSessionIdentity> {
   const authHeader = getHeaderValue(req.headers, 'authorization');
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
 
   if (!token) {
     throw Object.assign(
-      new Error('Admin session locked. Please unlock with your admin passphrase or staff account.'),
+      new Error('Admin session locked. Please sign in with your admin password.'),
       { statusCode: 401 }
     );
   }
 
-  // 1. Check short-lived HMAC-signed admin passphrase session token first
+  // 1. Check HMAC-signed admin session token first
   if (token.startsWith(TOKEN_PREFIX)) {
     const verified = verifySignedAdminSessionToken(token);
     if (!verified) {
       throw Object.assign(
-        new Error('Your admin unlock session has expired or is invalid. Please unlock again.'),
+        new Error('Your admin session expired or is invalid. Please unlock again.'),
         { statusCode: 401 }
       );
     }
@@ -343,7 +620,6 @@ async function authenticateAdminRequest(req: ServerlessRequest): Promise<AdminSe
     throw Object.assign(new Error('Authenticated user identity missing.'), { statusCode: 401 });
   }
 
-  // Verify admin privileges in public.admin_users or public.user_roles
   const adminUsersRes = await supabaseServiceFetch(
     `/rest/v1/admin_users?select=role,is_active,full_name&user_id=eq.${encodeURIComponent(userId)}&limit=1`
   );
@@ -381,7 +657,6 @@ async function authenticateAdminRequest(req: ServerlessRequest): Promise<AdminSe
     }
   }
 
-  // Optional server-side allowlist from private env var
   const allowlist = (process.env.ADMIN_BOOTSTRAP_EMAILS || '')
     .split(',')
     .map((e) => e.trim().toLowerCase())
@@ -398,50 +673,6 @@ async function authenticateAdminRequest(req: ServerlessRequest): Promise<AdminSe
   }
 
   throw Object.assign(new Error('Forbidden: Admin privileges required.'), { statusCode: 403 });
-}
-
-/**
- * Helper to write to public.products with graceful fallback if optional mirrored
- * columns (e.g. title vs name, stock_quantity vs stock_count, image_url vs image)
- * are absent in the active Supabase table schema.
- */
-async function mutateProductResilient(
-  path: string,
-  method: 'POST' | 'PATCH',
-  fullRow: Record<string, any>
-): Promise<{ ok: boolean; status: number; data: any }> {
-  const primaryRes = await supabaseServiceFetch(path, {
-    method,
-    headers: { Prefer: 'return=representation' },
-    body: JSON.stringify(method === 'POST' ? [fullRow] : fullRow),
-  });
-
-  if (primaryRes.ok) return primaryRes;
-
-  // Retry without duplicate alias columns if PostgREST reports an unknown column (PGRST204 / 42703)
-  const errCode = String(primaryRes.data?.code || '');
-  const errMsg = String(primaryRes.data?.message || '').toLowerCase();
-  if (
-    errCode === 'PGRST204' ||
-    errCode === '42703' ||
-    errMsg.includes('column') ||
-    errMsg.includes('schema cache')
-  ) {
-    const minimalRow: Record<string, any> = {};
-    const skipIfMissing = ['title', 'stock_quantity', 'image_url'];
-    for (const [k, v] of Object.entries(fullRow)) {
-      if (v !== undefined && !skipIfMissing.includes(k)) {
-        minimalRow[k] = v;
-      }
-    }
-    return supabaseServiceFetch(path, {
-      method,
-      headers: { Prefer: 'return=representation' },
-      body: JSON.stringify(method === 'POST' ? [minimalRow] : minimalRow),
-    });
-  }
-
-  return primaryRes;
 }
 
 export default async function handler(req: ServerlessRequest, res: ServerlessResponse) {
@@ -467,26 +698,97 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
       return res.status(400).json({ error: 'Missing required action parameter.' });
     }
 
-    // 1. Admin Passphrase Unlock -> verifies against process.env.ADMIN_BOOTSTRAP_SECRET
-    //    and returns a short-lived HMAC-signed session token for sessionStorage
-    if (action === 'unlock_admin') {
+    // 0. Public auth status check (exposes ZERO secrets — only whether setup/claim is needed)
+    if (action === 'auth_config') {
       const configuredSecret = getAdminBootstrapSecret();
+      let mode: 'configured' | 'claimed' | 'setup_required' = 'configured';
       if (!configuredSecret) {
-        return res.status(503).json({
-          error:
-            'Admin passphrase unlock is not configured on the server. Set ADMIN_BOOTSTRAP_SECRET in your server environment variables.',
+        const claimed = await getClaimedPasscodeHash();
+        mode = claimed ? 'claimed' : 'setup_required';
+      }
+      return res.status(200).json({
+        ok: true,
+        mode,
+        hasSupabaseServiceKey: hasServerSupabaseServiceConfig(),
+      });
+    }
+
+    // 1. One-time first-run Admin Password Claim (ONLY allowed when ADMIN_BOOTSTRAP_SECRET
+    //    is unset AND no admin password has been claimed yet; locks immediately after claim).
+    if (action === 'claim_admin') {
+      const configuredSecret = getAdminBootstrapSecret();
+      if (configuredSecret) {
+        return res.status(403).json({
+          error: 'Admin password is already configured via server environment variables.',
         });
       }
 
+      const existingHash = await getClaimedPasscodeHash();
+      if (existingHash) {
+        return res.status(403).json({
+          error: 'Admin password has already been claimed. Please sign in with your password.',
+        });
+      }
+
+      const newPassphrase =
+        typeof payload.passphrase === 'string' ? payload.passphrase.trim() : '';
+      if (newPassphrase.length < 6) {
+        return res.status(400).json({
+          error: 'Please choose an admin password with at least 6 characters.',
+        });
+      }
+
+      const scryptHash = hashPassphraseScrypt(newPassphrase);
+      await saveClaimedPasscodeHash(scryptHash);
+
+      const identity = {
+        userId: 'admin-bootstrap',
+        email: 'ops@infinity.store',
+        role: 'super_admin',
+        name: 'Operations Admin',
+      };
+      const { token, expiresAt } = signAdminSessionToken(identity);
+      return res.status(200).json({
+        ok: true,
+        authorized: true,
+        claimed: true,
+        token,
+        expiresAt,
+        user: {
+          id: identity.userId,
+          email: identity.email,
+          role: identity.role,
+          name: identity.name,
+        },
+      });
+    }
+
+    // 2. Admin Passphrase Unlock -> verifies against process.env.ADMIN_BOOTSTRAP_SECRET
+    //    (which always overrides any claimed fallback hash), or against claimed scrypt hash.
+    if (action === 'unlock_admin') {
       const providedPassphrase =
         typeof payload.passphrase === 'string' ? payload.passphrase.trim() : '';
 
       if (!providedPassphrase) {
-        return res.status(400).json({ error: 'Please enter the admin passphrase.' });
+        return res.status(400).json({ error: 'Please enter the admin password.' });
       }
 
-      if (!timingSafeEquals(providedPassphrase, configuredSecret)) {
-        return res.status(401).json({ error: 'Incorrect admin passphrase. Access denied.' });
+      const configuredSecret = getAdminBootstrapSecret();
+      if (configuredSecret) {
+        if (!timingSafeEquals(providedPassphrase, configuredSecret)) {
+          return res.status(401).json({ error: 'Incorrect admin password. Access denied.' });
+        }
+      } else {
+        const claimedHash = await getClaimedPasscodeHash();
+        if (!claimedHash) {
+          return res.status(409).json({
+            setupRequired: true,
+            error: 'No admin password is set yet. Create your admin password to unlock this panel.',
+          });
+        }
+        if (!verifyPassphraseScrypt(providedPassphrase, claimedHash)) {
+          return res.status(401).json({ error: 'Incorrect admin password. Access denied.' });
+        }
       }
 
       const identity = {
@@ -511,7 +813,7 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
       });
     }
 
-    // 2. WhatsApp verification webhook (verified via private HMAC/secret header)
+    // 3. WhatsApp verification webhook (verified via private HMAC/secret header)
     if (action === 'whatsapp_webhook') {
       const webhookSecret = (process.env.WHATSAPP_WEBHOOK_SECRET || '').trim();
       const providedSecret = getHeaderValue(req.headers, 'x-webhook-secret');
@@ -527,14 +829,12 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
 
       const orderId = sanitizeServerText(payload.orderId || '', 64);
       if (orderId) {
-        await supabaseServiceFetch(
+        await mutateTableResilient(
           `/rest/v1/orders?or=(id.eq.${encodeURIComponent(orderId)},order_number.eq.${encodeURIComponent(orderId)})`,
+          'PATCH',
           {
-            method: 'PATCH',
-            body: JSON.stringify({
-              is_whatsapp_verified: true,
-              updated_at: new Date().toISOString(),
-            }),
+            is_whatsapp_verified: true,
+            updated_at: new Date().toISOString(),
           }
         );
       }
@@ -542,7 +842,7 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
       return res.status(200).json({ ok: true, verifiedPhone: rawPhone });
     }
 
-    // All remaining actions require a verified admin session token (signed passphrase token or Supabase JWT)
+    // All remaining actions require a verified admin session token (signed token or Supabase JWT)
     const admin = await authenticateAdminRequest(req);
 
     switch (action) {
@@ -561,13 +861,16 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
       }
 
       case 'get_dashboard_metrics': {
-        const [orders, productsRes, profilesRes] = await Promise.all([
+        const [orders, products, profilesRes] = await Promise.all([
           fetchOrdersWithItems(250),
-          supabaseServiceFetch('/rest/v1/products?select=*'),
-          supabaseServiceFetch('/rest/v1/profiles?select=id'),
+          fetchAllProductsResilient(),
+          supabaseServiceFetch('/rest/v1/profiles?select=id').catch(() => ({
+            ok: false,
+            status: 500,
+            data: [],
+          })),
         ]);
 
-        const products = productsRes.ok && Array.isArray(productsRes.data) ? productsRes.data : [];
         const profiles = profilesRes.ok && Array.isArray(profilesRes.data) ? profilesRes.data : [];
 
         const totalRevenue = orders.reduce(
@@ -580,7 +883,7 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
           )
         ).length;
         const lowStockCount = products.filter((p: any) => {
-          const stock = Number(p.stock_count ?? p.stock_quantity ?? p.stockCount ?? 0);
+          const stock = Number(p.stock ?? p.stock_count ?? p.stock_quantity ?? p.stockCount ?? 0);
           const threshold = Number(p.low_stock_threshold ?? 10);
           return stock <= threshold;
         }).length;
@@ -633,14 +936,26 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
         }
 
         const now = new Date().toISOString();
-        const updateRes = await supabaseServiceFetch(
+        let updateRes = await mutateTableResilient(
           `/rest/v1/orders?id=eq.${encodeURIComponent(orderId)}`,
-          {
-            method: 'PATCH',
-            headers: { Prefer: 'return=representation' },
-            body: JSON.stringify({ status: newStatus, updated_at: now }),
-          }
+          'PATCH',
+          { status: newStatus, updated_at: now }
         );
+
+        let updatedRows = updateRes.ok && Array.isArray(updateRes.data) ? updateRes.data : [];
+
+        // Fallback: if caller passed order_number (e.g., INF-...) instead of UUID id
+        if (updatedRows.length === 0) {
+          const byNumberRes = await mutateTableResilient(
+            `/rest/v1/orders?order_number=eq.${encodeURIComponent(orderId)}`,
+            'PATCH',
+            { status: newStatus, updated_at: now }
+          );
+          if (byNumberRes.ok && Array.isArray(byNumberRes.data) && byNumberRes.data.length > 0) {
+            updateRes = byNumberRes;
+            updatedRows = byNumberRes.data;
+          }
+        }
 
         if (!updateRes.ok) {
           return res.status(updateRes.status).json({
@@ -648,18 +963,17 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
           });
         }
 
-        const updatedRows = Array.isArray(updateRes.data) ? updateRes.data : [];
         if (updatedRows.length === 0) {
           return res.status(404).json({ error: `Order ${orderId} was not found in database.` });
         }
 
-        // Record audit trail (best-effort if table exists)
+        const canonicalOrderId = String(updatedRows[0]?.id || orderId);
         await supabaseServiceFetch('/rest/v1/order_status_history', {
           method: 'POST',
           body: JSON.stringify([
             {
               id: `hist-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-              order_id: orderId,
+              order_id: canonicalOrderId,
               status: newStatus,
               notes,
               created_by: admin.email,
@@ -675,18 +989,8 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
       }
 
       case 'list_products': {
-        const prodRes = await supabaseServiceFetch(
-          '/rest/v1/products?select=*&order=created_at.desc'
-        );
-        if (!prodRes.ok) {
-          return res.status(prodRes.status).json({
-            error: formatSupabaseError(prodRes.data, 'Failed to load products catalog'),
-          });
-        }
-        return res.status(200).json({
-          ok: true,
-          products: Array.isArray(prodRes.data) ? prodRes.data : [],
-        });
+        const products = await fetchAllProductsResilient();
+        return res.status(200).json({ ok: true, products });
       }
 
       case 'list_inventory_transactions': {
@@ -731,17 +1035,19 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
         }
 
         const existing = prodRes.data[0];
-        const previousStock = Number(existing.stock_count ?? existing.stock_quantity ?? 0);
+        const previousStock = Number(existing.stock ?? existing.stock_count ?? existing.stock_quantity ?? 0);
         const newStock = Math.max(0, previousStock + changeAmount);
         const now = new Date().toISOString();
 
-        const patchRes = await mutateProductResilient(
+        const patchRes = await mutateTableResilient(
           `/rest/v1/products?id=eq.${encodeURIComponent(productId)}`,
           'PATCH',
           {
+            stock: newStock,
             stock_count: newStock,
             stock_quantity: newStock,
             in_stock: newStock > 0,
+            updated_at: now,
           }
         );
 
@@ -783,24 +1089,31 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
         const name = sanitizeServerText(payload.name || payload.title, 120);
         const category = sanitizeServerText(payload.category || 'snacks', 60);
         const price = Number(payload.price);
-        const stockCount = Math.max(0, Number(payload.stock_count ?? payload.stock_quantity ?? 0));
+        const stockCount = Math.max(
+          0,
+          Number(payload.stock ?? payload.stock_count ?? payload.stock_quantity ?? 0)
+        );
 
         if (!name || !Number.isFinite(price) || price < 0) {
-          return res.status(400).json({ error: 'Invalid product payload: name and non-negative price are required.' });
+          return res
+            .status(400)
+            .json({ error: 'Invalid product payload: name and non-negative price are required.' });
         }
 
         const now = new Date().toISOString();
+        const cleanImg = sanitizeImageUrl(payload.image || payload.image_url);
         const productRow: Record<string, any> = {
           name,
           title: name,
           category,
           price,
           original_price: payload.original_price ? Number(payload.original_price) : null,
+          stock: stockCount,
           stock_count: stockCount,
           stock_quantity: stockCount,
           low_stock_threshold: Number(payload.low_stock_threshold ?? 10),
-          image: sanitizeServerText(payload.image || payload.image_url, 1200),
-          image_url: sanitizeServerText(payload.image_url || payload.image, 1200),
+          image: cleanImg,
+          image_url: cleanImg,
           unit: sanitizeServerText(payload.unit || '1 pc', 40),
           description: sanitizeServerText(payload.description || '', 500),
           in_stock: stockCount > 0,
@@ -809,9 +1122,10 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
           is_late_night: Boolean(payload.is_late_night),
           is_flash_deal: Boolean(payload.is_flash_deal),
           created_at: now,
+          updated_at: now,
         };
 
-        const insertRes = await mutateProductResilient('/rest/v1/products', 'POST', productRow);
+        const insertRes = await mutateTableResilient('/rest/v1/products', 'POST', productRow);
 
         if (!insertRes.ok) {
           return res.status(insertRes.status).json({
@@ -850,19 +1164,26 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
           return res.status(400).json({ error: 'Missing product id.' });
         }
 
-        const updates: Record<string, any> = {};
+        const updates: Record<string, any> = {
+          updated_at: new Date().toISOString(),
+        };
         if (payload.name !== undefined) {
           const cleanName = sanitizeServerText(payload.name, 120);
           updates.name = cleanName;
           updates.title = cleanName;
         }
-        if (payload.category !== undefined) updates.category = sanitizeServerText(payload.category, 60);
-        if (payload.price !== undefined) updates.price = Math.max(0, Number(payload.price));
+        if (payload.category !== undefined) {
+          updates.category = sanitizeServerText(payload.category, 60);
+        }
+        if (payload.price !== undefined) {
+          updates.price = Math.max(0, Number(payload.price));
+        }
         if (payload.original_price !== undefined) {
           updates.original_price = payload.original_price ? Number(payload.original_price) : null;
         }
-        if (payload.stock_count !== undefined) {
-          const stock = Math.max(0, Number(payload.stock_count));
+        if (payload.stock_count !== undefined || payload.stock !== undefined) {
+          const stock = Math.max(0, Number(payload.stock_count ?? payload.stock));
+          updates.stock = stock;
           updates.stock_count = stock;
           updates.stock_quantity = stock;
           updates.in_stock = stock > 0;
@@ -870,21 +1191,27 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
         if (payload.low_stock_threshold !== undefined) {
           updates.low_stock_threshold = Math.max(0, Number(payload.low_stock_threshold));
         }
-        if (payload.image !== undefined) {
-          const cleanImg = sanitizeServerText(payload.image, 1200);
+        if (payload.image !== undefined || payload.image_url !== undefined) {
+          const cleanImg = sanitizeImageUrl(payload.image ?? payload.image_url);
           updates.image = cleanImg;
           updates.image_url = cleanImg;
         }
-        if (payload.unit !== undefined) updates.unit = sanitizeServerText(payload.unit, 40);
+        if (payload.unit !== undefined) {
+          updates.unit = sanitizeServerText(payload.unit, 40);
+        }
         if (payload.description !== undefined) {
           updates.description = sanitizeServerText(payload.description, 500);
         }
         if (payload.is_active !== undefined) updates.is_active = Boolean(payload.is_active);
         if (payload.is_popular !== undefined) updates.is_popular = Boolean(payload.is_popular);
-        if (payload.is_late_night !== undefined) updates.is_late_night = Boolean(payload.is_late_night);
-        if (payload.is_flash_deal !== undefined) updates.is_flash_deal = Boolean(payload.is_flash_deal);
+        if (payload.is_late_night !== undefined) {
+          updates.is_late_night = Boolean(payload.is_late_night);
+        }
+        if (payload.is_flash_deal !== undefined) {
+          updates.is_flash_deal = Boolean(payload.is_flash_deal);
+        }
 
-        const updateRes = await mutateProductResilient(
+        const updateRes = await mutateTableResilient(
           `/rest/v1/products?id=eq.${encodeURIComponent(productId)}`,
           'PATCH',
           updates
@@ -943,20 +1270,26 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
           return res.status(413).json({ error: 'Image exceeds 5MB upload limit.' });
         }
 
-        const ext = (rawFileName.split('.').pop() || 'png').replace(/[^a-zA-Z0-9]/g, '').slice(0, 6) || 'png';
+        const ext =
+          (rawFileName.split('.').pop() || 'png').replace(/[^a-zA-Z0-9]/g, '').slice(0, 6) ||
+          'png';
         const filePath = `catalog/item-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.${ext}`;
         const { supabaseUrl, serviceRoleKey } = getServerSupabaseConfig();
+
+        const storageHeaders: Record<string, string> = {
+          apikey: serviceRoleKey,
+          'Content-Type': mimeType,
+          'x-upsert': 'true',
+        };
+        if (isJwtLikeKey(serviceRoleKey)) {
+          storageHeaders.Authorization = `Bearer ${serviceRoleKey}`;
+        }
 
         const uploadRes = await fetch(
           `${supabaseUrl}/storage/v1/object/product-images/${filePath}`,
           {
             method: 'POST',
-            headers: {
-              apikey: serviceRoleKey,
-              Authorization: `Bearer ${serviceRoleKey}`,
-              'Content-Type': mimeType,
-              'x-upsert': 'true',
-            },
+            headers: storageHeaders,
             body: buffer,
           }
         );

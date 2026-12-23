@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { motion } from 'motion/react';
 import {
   Lock,
@@ -11,10 +11,13 @@ import {
   Eye,
   EyeOff,
   X,
+  CheckCircle2,
 } from 'lucide-react';
 import {
   supabase,
   SUPABASE_URL,
+  getAdminAuthConfig,
+  claimAdminPassphrase,
   unlockAdminWithPassphrase,
   verifyAdminToken,
   AdminSessionUser,
@@ -36,8 +39,13 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({
   initialMessage = null,
   onClose,
 }) => {
-  const [authTab, setAuthTab] = useState<'passphrase' | 'staff'>('passphrase');
+  const [showStaffForm, setShowStaffForm] = useState(false);
+  const [authMode, setAuthMode] = useState<'configured' | 'claimed' | 'setup_required'>('configured');
+  const [checkingConfig, setCheckingConfig] = useState(true);
+  const [hasServiceKey, setHasServiceKey] = useState(true);
+
   const [passphrase, setPassphrase] = useState('');
+  const [confirmPassphrase, setConfirmPassphrase] = useState('');
   const [showPassphrase, setShowPassphrase] = useState(false);
 
   const [email, setEmail] = useState('');
@@ -48,6 +56,26 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({
   const [loading, setLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(initialMessage);
   const [failedCount, setFailedCount] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    getAdminAuthConfig()
+      .then((cfg) => {
+        if (!active) return;
+        if (cfg.ok) {
+          setAuthMode(cfg.mode);
+          setHasServiceKey(cfg.hasSupabaseServiceKey);
+        } else if (cfg.error && !initialMessage) {
+          setErrorMessage(cfg.error);
+        }
+      })
+      .finally(() => {
+        if (active) setCheckingConfig(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [initialMessage]);
 
   const checkCooldown = (): boolean => {
     const remaining = getCooldownRemainingSeconds('admin_login_lock', 30000);
@@ -75,23 +103,42 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({
     if (checkCooldown()) return;
 
     if (!passphrase.trim()) {
-      setErrorMessage('Please enter your Admin Unlock Passphrase.');
+      setErrorMessage('Please enter your admin password.');
       return;
+    }
+
+    if (authMode === 'setup_required') {
+      if (passphrase.trim().length < 6) {
+        setErrorMessage('Please choose a password with at least 6 characters.');
+        return;
+      }
+      if (passphrase.trim() !== confirmPassphrase.trim()) {
+        setErrorMessage('Passwords do not match. Please re-enter.');
+        return;
+      }
     }
 
     setLoading(true);
     try {
-      const res = await unlockAdminWithPassphrase(passphrase);
+      const res =
+        authMode === 'setup_required'
+          ? await claimAdminPassphrase(passphrase)
+          : await unlockAdminWithPassphrase(passphrase);
+
       if (!res.ok || !res.user) {
-        recordFailure(res.error || 'Invalid admin passphrase.');
+        if ('setupRequired' in res && res.setupRequired) {
+          setAuthMode('setup_required');
+        }
+        recordFailure(res.error || 'Invalid admin password.');
         return;
       }
 
       setFailedCount(0);
       setPassphrase('');
+      setConfirmPassphrase('');
       onSuccess(res.user);
     } catch (err: any) {
-      recordFailure(err?.message || 'Unable to verify passphrase with backend API.');
+      recordFailure(err?.message || 'Unable to verify password with backend API.');
     } finally {
       setLoading(false);
     }
@@ -143,6 +190,8 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({
     ? SUPABASE_URL.replace(/^https?:\/\//, '').split('.')[0]
     : 'Backend API Mode';
 
+  const isSetup = authMode === 'setup_required' && !showStaffForm;
+
   const cardContent = (
     <motion.div
       initial={{ opacity: 0, y: 14, scale: 0.98 }}
@@ -167,52 +216,47 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({
           <Lock className="w-7 h-7" />
         </div>
         <h1 className="text-2xl font-black text-white font-display tracking-tight">
-          {mode === 'modal' ? 'Unlock Admin Session' : 'Infinity Operations'}
+          {isSetup
+            ? 'Set Admin Password'
+            : mode === 'modal'
+            ? 'Unlock Admin Session'
+            : 'Infinity Operations'}
         </h1>
         <p className="text-xs sm:text-sm text-gray-400 mt-1.5 font-medium">
-          {mode === 'modal'
-            ? 'Re-verify your admin passphrase to continue managing orders & inventory'
-            : 'Secure Server-Verified Admin & Management Console'}
+          {isSetup
+            ? 'First-time setup: create your admin password to unlock Orders, Products & Stock'
+            : mode === 'modal'
+            ? 'Enter your admin password to reconnect your session'
+            : 'Enter your admin password to access Live Orders, Products & Inventory'}
         </p>
         <div className="inline-flex items-center gap-2 mt-3 px-3 py-1 rounded-full bg-[#1E293B]/80 border border-gray-700/50 text-[11px] text-gray-300">
           <ShieldCheck className="w-3.5 h-3.5 text-[#30D158]" />
-          <span>Signed Session Token • Server Service-Role API</span>
+          <span>Server-Verified Session • Auto-Saved</span>
         </div>
       </div>
 
-      {/* Mode Switcher Tabs */}
-      <div className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-[#0B0F17] border border-[#1E293B] mb-5">
-        <button
-          type="button"
-          onClick={() => {
-            setAuthTab('passphrase');
-            setErrorMessage(null);
-          }}
-          className={`py-2 px-3 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
-            authTab === 'passphrase'
-              ? 'bg-[#0A84FF] text-white shadow-sm'
-              : 'text-gray-400 hover:text-white'
-          }`}
-        >
-          <KeyRound className="w-3.5 h-3.5" />
-          <span>Passphrase Unlock</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            setAuthTab('staff');
-            setErrorMessage(null);
-          }}
-          className={`py-2 px-3 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
-            authTab === 'staff'
-              ? 'bg-[#0A84FF] text-white shadow-sm'
-              : 'text-gray-400 hover:text-white'
-          }`}
-        >
-          <Mail className="w-3.5 h-3.5" />
-          <span>Staff Account</span>
-        </button>
-      </div>
+      {/* First-run setup notice when admin password is not configured yet */}
+      {!checkingConfig && isSetup && (
+        <div className="mb-5 p-3.5 rounded-2xl bg-blue-950/50 border border-blue-800/60 text-blue-200 text-xs flex items-start gap-2.5">
+          <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-[#0A84FF]" />
+          <div className="flex-1 leading-relaxed">
+            <span className="font-bold text-white">First-Time Setup:</span> No admin password is set
+            on the server yet. Choose a password below to lock and unlock your Admin Console
+            immediately.
+          </div>
+        </div>
+      )}
+
+      {/* Missing service key warning */}
+      {!checkingConfig && !hasServiceKey && (
+        <div className="mb-5 p-3.5 rounded-2xl bg-amber-950/50 border border-amber-700/60 text-amber-200 text-xs flex items-start gap-2.5">
+          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
+          <div className="flex-1 leading-relaxed">
+            Server database credentials are not detected yet. Add your Supabase URL and service-role
+            key in your hosting Environment Variables so database reads & writes connect live.
+          </div>
+        </div>
+      )}
 
       {/* Error Alert */}
       {errorMessage && (
@@ -222,8 +266,8 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({
         </div>
       )}
 
-      {/* Passphrase Unlock Form */}
-      {authTab === 'passphrase' ? (
+      {/* Primary Single-Password Unlock / Setup Form */}
+      {!showStaffForm ? (
         <form onSubmit={handlePassphraseSubmit} className="space-y-4">
           <input
             type="text"
@@ -238,7 +282,7 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({
 
           <div>
             <label className="block text-xs font-bold text-gray-300 uppercase tracking-wider mb-1.5">
-              Admin Unlock Passphrase
+              {isSetup ? 'Choose Admin Password' : 'Admin Password'}
             </label>
             <div className="relative">
               <KeyRound className="w-4 h-4 text-gray-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -248,40 +292,69 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({
                 autoFocus
                 value={passphrase}
                 onChange={(e) => setPassphrase(e.target.value)}
-                placeholder="Enter server admin secret passphrase"
+                placeholder={isSetup ? 'Minimum 6 characters' : 'Enter your admin password'}
                 className="w-full pl-10 pr-10 py-3 rounded-xl bg-[#0B0F17] border border-[#1E293B] text-white text-sm placeholder-gray-500 focus:outline-none focus:border-[#0A84FF] focus:ring-1 focus:ring-[#0A84FF] transition-all select-text"
               />
               <button
                 type="button"
                 onClick={() => setShowPassphrase(!showPassphrase)}
                 className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-500 hover:text-gray-300 cursor-pointer"
-                aria-label={showPassphrase ? 'Hide passphrase' : 'Show passphrase'}
+                aria-label={showPassphrase ? 'Hide password' : 'Show password'}
               >
                 {showPassphrase ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
               </button>
             </div>
-            <p className="text-[11px] text-gray-500 mt-1.5">
-              Verified strictly on the server via <code className="text-gray-400">/api/admin-action</code>. Issues a short-lived signed session token in <code className="text-gray-400">sessionStorage</code>.
-            </p>
           </div>
+
+          {isSetup && (
+            <div>
+              <label className="block text-xs font-bold text-gray-300 uppercase tracking-wider mb-1.5">
+                Confirm Admin Password
+              </label>
+              <div className="relative">
+                <KeyRound className="w-4 h-4 text-gray-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type={showPassphrase ? 'text' : 'password'}
+                  required
+                  value={confirmPassphrase}
+                  onChange={(e) => setConfirmPassphrase(e.target.value)}
+                  placeholder="Re-enter password"
+                  className="w-full pl-10 pr-4 py-3 rounded-xl bg-[#0B0F17] border border-[#1E293B] text-white text-sm placeholder-gray-500 focus:outline-none focus:border-[#0A84FF] focus:ring-1 focus:ring-[#0A84FF] transition-all select-text"
+                />
+              </div>
+            </div>
+          )}
 
           <button
             type="submit"
-            disabled={loading}
+            disabled={loading || checkingConfig}
             className="w-full py-3 px-4 rounded-xl bg-[#0A84FF] hover:bg-[#0070E0] text-white font-bold text-sm shadow-lg shadow-[#0A84FF]/25 transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 mt-2"
           >
-            {loading ? (
+            {loading || checkingConfig ? (
               <span className="inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
             ) : (
               <>
-                <span>Unlock Admin Console</span>
+                <span>{isSetup ? 'Save Password & Unlock' : 'Unlock Admin Console'}</span>
                 <ArrowRight className="w-4 h-4" />
               </>
             )}
           </button>
+
+          <div className="pt-2 text-center">
+            <button
+              type="button"
+              onClick={() => {
+                setShowStaffForm(true);
+                setErrorMessage(null);
+              }}
+              className="text-xs text-gray-400 hover:text-white transition-colors cursor-pointer"
+            >
+              Sign in with Staff Email instead
+            </button>
+          </div>
         </form>
       ) : (
-        /* Staff Email / Password Supabase Auth Form */
+        /* Optional Staff Email / Password Supabase Auth Form */
         <form onSubmit={handleStaffSubmit} className="space-y-4">
           <input
             type="text"
@@ -349,6 +422,19 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({
               </>
             )}
           </button>
+
+          <div className="pt-2 text-center">
+            <button
+              type="button"
+              onClick={() => {
+                setShowStaffForm(false);
+                setErrorMessage(null);
+              }}
+              className="text-xs text-gray-400 hover:text-white transition-colors cursor-pointer"
+            >
+              Back to Admin Password Login
+            </button>
+          </div>
         </form>
       )}
     </motion.div>
@@ -364,13 +450,11 @@ export const AdminLogin: React.FC<AdminLoginProps> = ({
 
   return (
     <div className="min-h-screen bg-[#0B0F17] flex flex-col justify-center items-center px-4 py-12 relative overflow-hidden font-sans select-none">
-      {/* Ambient background glows */}
       <div className="absolute top-1/4 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[600px] h-[400px] bg-[#0A84FF]/10 rounded-full blur-3xl pointer-events-none" />
       <div className="absolute bottom-10 left-10 w-[300px] h-[300px] bg-[#30D158]/5 rounded-full blur-3xl pointer-events-none" />
 
       {cardContent}
 
-      {/* Database indicator */}
       <div className="mt-6 text-center text-xs text-gray-500 flex items-center gap-2">
         <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
         <span>Connected Node: {projectSlug}</span>

@@ -33,7 +33,8 @@ DECLARE
   jwt_role text;
 BEGIN
   -- 1. Allow trusted server-side service_role calls
-  IF auth.role() = 'service_role' THEN
+  IF auth.role() = 'service_role'
+     OR current_setting('request.jwt.claim.role', true) = 'service_role' THEN
     RETURN true;
   END IF;
 
@@ -184,7 +185,7 @@ CREATE TRIGGER trg_validate_and_sanitize_order
 -- A. PRODUCTS TABLE
 -- Public SELECT allowed; INSERT/UPDATE/DELETE strictly restricted to verified admins
 ALTER TABLE IF EXISTS public.products ENABLE ROW LEVEL SECURITY;
-ALTER TABLE IF EXISTS public.products FORCE ROW LEVEL SECURITY;
+ALTER TABLE IF EXISTS public.products NO FORCE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS "Public read products" ON public.products;
 DROP POLICY IF EXISTS "Allow public read access to products" ON public.products;
@@ -219,7 +220,7 @@ CREATE POLICY "Admins delete products"
 -- Public INSERT allowed ONLY with strict column validation;
 -- Public SELECT of all orders BLOCKED to prevent leaking student addresses/phones.
 ALTER TABLE IF EXISTS public.orders ENABLE ROW LEVEL SECURITY;
-ALTER TABLE IF EXISTS public.orders FORCE ROW LEVEL SECURITY;
+ALTER TABLE IF EXISTS public.orders NO FORCE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS "Allow public insert to orders" ON public.orders;
 DROP POLICY IF EXISTS "Allow read access to orders" ON public.orders;
@@ -264,7 +265,26 @@ CREATE POLICY "Admins delete orders"
 -- Public INSERT allowed only for a freshly created pending parent order;
 -- Public SELECT blocked (served via secure single-order RPC or admin JWT).
 ALTER TABLE IF EXISTS public.order_items ENABLE ROW LEVEL SECURITY;
-ALTER TABLE IF EXISTS public.order_items FORCE ROW LEVEL SECURITY;
+ALTER TABLE IF EXISTS public.order_items NO FORCE ROW LEVEL SECURITY;
+
+CREATE OR REPLACE FUNCTION public.is_recent_pending_order(p_order_id uuid)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+    FROM public.orders o
+    WHERE o.id = p_order_id
+      AND lower(COALESCE(o.status, 'pending')) = 'pending'
+      AND o.created_at > now() - interval '15 minutes'
+  );
+$$;
+
+REVOKE ALL ON FUNCTION public.is_recent_pending_order(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.is_recent_pending_order(uuid) TO anon, authenticated, service_role;
 
 DROP POLICY IF EXISTS "Allow public insert to order_items" ON public.order_items;
 DROP POLICY IF EXISTS "Allow read access to order_items" ON public.order_items;
@@ -280,13 +300,7 @@ CREATE POLICY "Validated public order_items insert"
   WITH CHECK (
     quantity > 0
     AND COALESCE(price_snapshot, price, 0) >= 0
-    AND EXISTS (
-      SELECT 1
-      FROM public.orders o
-      WHERE o.id = order_id
-        AND lower(COALESCE(o.status, 'pending')) = 'pending'
-        AND o.created_at > now() - interval '15 minutes'
-    )
+    AND public.is_recent_pending_order(order_id)
   );
 
 CREATE POLICY "Admins select order_items"

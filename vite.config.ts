@@ -2,7 +2,11 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { defineConfig, loadEnv, type ViteDevServer } from 'vite';
+import { defineConfig, loadEnv, type PreviewServer, type ViteDevServer } from 'vite';
+import adminActionHandler from './api/admin-action';
+import ordersHandler from './api/orders';
+import productsHandler from './api/products';
+import categoriesHandler from './api/categories';
 
 const MAX_API_BODY_BYTES = 8 * 1024 * 1024; // 8MB (supports product image uploads)
 
@@ -73,6 +77,82 @@ function createServerlessResponseAdapter(res: ServerResponse) {
   return adapter;
 }
 
+const API_ROUTE_MAP: Record<string, { file: string; staticHandler: any }> = {
+  '/api/admin-action': { file: '/api/admin-action.ts', staticHandler: adminActionHandler },
+  '/api/orders': { file: '/api/orders.ts', staticHandler: ordersHandler },
+  '/api/products': { file: '/api/products.ts', staticHandler: productsHandler },
+  '/api/categories': { file: '/api/categories.ts', staticHandler: categoriesHandler },
+};
+
+function attachApiAndAdminMiddleware(
+  middlewares: ViteDevServer['middlewares'],
+  ssrLoadModule?: (url: string) => Promise<Record<string, any>>
+) {
+  middlewares.use(async (req, res, next) => {
+    const url = req.url || '';
+    const pathOnly = url.split('?')[0].split('#')[0].replace(/\/+$/, '') || '/';
+
+    const routeEntry = API_ROUTE_MAP[pathOnly];
+    if (routeEntry) {
+      const resAdapter = createServerlessResponseAdapter(res);
+      try {
+        const body =
+          req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH'
+            ? await readJsonBody(req)
+            : {};
+
+        let handler = routeEntry.staticHandler;
+        if (ssrLoadModule) {
+          try {
+            const mod = await ssrLoadModule(routeEntry.file);
+            if (typeof mod?.default === 'function') {
+              handler = mod.default;
+            }
+          } catch {
+            // Fall back to statically imported handler
+          }
+        }
+
+        if (typeof handler !== 'function') {
+          resAdapter.status(500).json({ error: `API handler for ${pathOnly} failed to load.` });
+          return;
+        }
+
+        const queryObj: Record<string, string> = {};
+        try {
+          const parsed = new URL(url, 'http://localhost');
+          parsed.searchParams.forEach((v, k) => {
+            queryObj[k] = v;
+          });
+        } catch {}
+
+        await handler(
+          {
+            method: req.method,
+            headers: req.headers,
+            body,
+            query: queryObj,
+          },
+          resAdapter
+        );
+        return;
+      } catch (err: any) {
+        const code = Number(err?.statusCode || 500);
+        resAdapter.status(code).json({
+          error: err?.message || `API middleware error on ${pathOnly}.`,
+        });
+        return;
+      }
+    }
+
+    // Dedicated /admin entry point rewrite
+    if (pathOnly === '/admin' || pathOnly.startsWith('/admin/')) {
+      req.url = '/admin.html';
+    }
+    next();
+  });
+}
+
 export default defineConfig(({ mode }) => {
   // Load server-side env vars (.env / .env.local) into Node process.env ONLY.
   // Vite still only exposes VITE_* variables to the client browser bundle.
@@ -90,124 +170,10 @@ export default defineConfig(({ mode }) => {
       {
         name: 'api-serverless-and-admin-rewrite',
         configureServer(server: ViteDevServer) {
-          server.middlewares.use(async (req, res, next) => {
-            const url = req.url || '';
-            const pathOnly = url.split('?')[0].split('#')[0];
-
-            // 1. Mount /api/admin-action using the exact same Vercel serverless handler
-            if (pathOnly === '/api/admin-action' || pathOnly === '/api/admin-action/') {
-              const resAdapter = createServerlessResponseAdapter(res);
-              try {
-                const body = req.method === 'POST' ? await readJsonBody(req) : {};
-                const mod = await server.ssrLoadModule('/api/admin-action.ts');
-                const handler = mod?.default;
-                if (typeof handler !== 'function') {
-                  resAdapter.status(500).json({ error: 'Admin API handler failed to load.' });
-                  return;
-                }
-                const queryObj: Record<string, string> = {};
-                try {
-                  const parsed = new URL(url, 'http://localhost');
-                  parsed.searchParams.forEach((v, k) => {
-                    queryObj[k] = v;
-                  });
-                } catch {}
-
-                await handler(
-                  {
-                    method: req.method,
-                    headers: req.headers,
-                    body,
-                    query: queryObj,
-                  },
-                  resAdapter
-                );
-                return;
-              } catch (err: any) {
-                const code = Number(err?.statusCode || 500);
-                resAdapter.status(code).json({
-                  error: err?.message || 'Admin API middleware error.',
-                });
-                return;
-              }
-            }
-
-            // 2. Public storefront catalog proxy: /api/products
-            if (pathOnly === '/api/products') {
-              res.setHeader('Content-Type', 'application/json');
-              try {
-                const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '')
-                  .trim()
-                  .replace(/\/$/, '');
-                const key = (
-                  process.env.SUPABASE_SERVICE_ROLE_KEY ||
-                  process.env.VITE_SUPABASE_ANON_KEY ||
-                  ''
-                ).trim();
-                if (!supabaseUrl || !supabaseUrl.startsWith('http') || !key) {
-                  res.statusCode = 200;
-                  res.end(JSON.stringify({ products: [] }));
-                  return;
-                }
-                const targetUrl = `${supabaseUrl}/rest/v1/products?select=*&order=created_at.desc`;
-                const resp = await fetch(targetUrl, {
-                  headers: {
-                    apikey: key,
-                    Authorization: `Bearer ${key}`,
-                  },
-                });
-                const data = await resp.json();
-                res.statusCode = resp.ok ? 200 : 500;
-                res.end(JSON.stringify({ products: Array.isArray(data) ? data : [] }));
-                return;
-              } catch (err: any) {
-                res.statusCode = 500;
-                res.end(JSON.stringify({ error: err?.message || 'Failed to fetch products' }));
-                return;
-              }
-            }
-
-            // 3. Public storefront categories proxy: /api/categories
-            if (pathOnly === '/api/categories') {
-              res.setHeader('Content-Type', 'application/json');
-              try {
-                const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '')
-                  .trim()
-                  .replace(/\/$/, '');
-                const key = (
-                  process.env.SUPABASE_SERVICE_ROLE_KEY ||
-                  process.env.VITE_SUPABASE_ANON_KEY ||
-                  ''
-                ).trim();
-                if (!supabaseUrl || !supabaseUrl.startsWith('http') || !key) {
-                  res.statusCode = 200;
-                  res.end(JSON.stringify({ categories: [] }));
-                  return;
-                }
-                const targetUrl = `${supabaseUrl}/rest/v1/categories?select=*`;
-                const resp = await fetch(targetUrl, {
-                  headers: {
-                    apikey: key,
-                    Authorization: `Bearer ${key}`,
-                  },
-                });
-                const data = await resp.json();
-                res.statusCode = resp.ok ? 200 : 500;
-                res.end(JSON.stringify({ categories: Array.isArray(data) ? data : [] }));
-                return;
-              } catch (err: any) {
-                res.statusCode = 500;
-                res.end(JSON.stringify({ error: err?.message || 'Failed to fetch categories' }));
-                return;
-              }
-            }
-
-            // 4. Dedicated /admin entry point rewrite
-            if (pathOnly === '/admin' || pathOnly === '/admin/' || pathOnly.startsWith('/admin/')) {
-              req.url = '/admin.html';
-            }
-            next();
-          });
+          attachApiAndAdminMiddleware(server.middlewares, (file) => server.ssrLoadModule(file));
+        },
+        configurePreviewServer(server: PreviewServer) {
+          attachApiAndAdminMiddleware(server.middlewares);
         },
       },
     ],

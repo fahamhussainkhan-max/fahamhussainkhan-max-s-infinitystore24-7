@@ -212,17 +212,23 @@ export interface AdminSessionUser {
 
 export const ADMIN_AUTH_REQUIRED_EVENT = 'infinity-admin-auth-required';
 
-const ADMIN_SESSION_STORAGE_KEYS = {
-  TOKEN: 'infinity_admin_session_token',
-  USER: 'infinity_admin_session_user',
-  EXPIRES_AT: 'infinity_admin_session_exp',
+const ADMIN_AUTH_STORAGE_KEYS = {
+  TOKEN: 'infinity_admin_auth_token',
+  USER: 'infinity_admin_auth_user',
+  EXPIRES_AT: 'infinity_admin_auth_exp',
 };
+
+const LEGACY_SESSION_KEYS = [
+  'infinity_admin_session_token',
+  'infinity_admin_session_user',
+  'infinity_admin_session_exp',
+];
 
 export function getStoredAdminToken(): string {
   try {
-    if (typeof window === 'undefined' || !window.sessionStorage) return '';
-    const token = window.sessionStorage.getItem(ADMIN_SESSION_STORAGE_KEYS.TOKEN) || '';
-    const expRaw = window.sessionStorage.getItem(ADMIN_SESSION_STORAGE_KEYS.EXPIRES_AT);
+    if (typeof window === 'undefined' || !window.localStorage) return '';
+    const token = window.localStorage.getItem(ADMIN_AUTH_STORAGE_KEYS.TOKEN) || '';
+    const expRaw = window.localStorage.getItem(ADMIN_AUTH_STORAGE_KEYS.EXPIRES_AT);
     if (!token) return '';
     if (expRaw) {
       const exp = Number(expRaw);
@@ -245,10 +251,10 @@ export function getStoredAdminSession(): {
   try {
     const token = getStoredAdminToken();
     if (!token) return null;
-    const rawUser = window.sessionStorage.getItem(ADMIN_SESSION_STORAGE_KEYS.USER);
+    const rawUser = window.localStorage.getItem(ADMIN_AUTH_STORAGE_KEYS.USER);
     if (!rawUser) return null;
     const user = JSON.parse(rawUser) as AdminSessionUser;
-    const expRaw = window.sessionStorage.getItem(ADMIN_SESSION_STORAGE_KEYS.EXPIRES_AT);
+    const expRaw = window.localStorage.getItem(ADMIN_AUTH_STORAGE_KEYS.EXPIRES_AT);
     return {
       token,
       user,
@@ -265,23 +271,30 @@ export function setStoredAdminSession(
   expiresAt?: number
 ): void {
   try {
-    if (typeof window === 'undefined' || !window.sessionStorage) return;
-    window.sessionStorage.setItem(ADMIN_SESSION_STORAGE_KEYS.TOKEN, token);
-    window.sessionStorage.setItem(ADMIN_SESSION_STORAGE_KEYS.USER, JSON.stringify(user));
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(ADMIN_AUTH_STORAGE_KEYS.TOKEN, token);
+    window.localStorage.setItem(ADMIN_AUTH_STORAGE_KEYS.USER, JSON.stringify(user));
     if (expiresAt && Number.isFinite(expiresAt)) {
-      window.sessionStorage.setItem(ADMIN_SESSION_STORAGE_KEYS.EXPIRES_AT, String(expiresAt));
+      window.localStorage.setItem(ADMIN_AUTH_STORAGE_KEYS.EXPIRES_AT, String(expiresAt));
     } else {
-      window.sessionStorage.removeItem(ADMIN_SESSION_STORAGE_KEYS.EXPIRES_AT);
+      window.localStorage.removeItem(ADMIN_AUTH_STORAGE_KEYS.EXPIRES_AT);
     }
   } catch {}
 }
 
 export function clearStoredAdminSession(): void {
   try {
-    if (typeof window === 'undefined' || !window.sessionStorage) return;
-    window.sessionStorage.removeItem(ADMIN_SESSION_STORAGE_KEYS.TOKEN);
-    window.sessionStorage.removeItem(ADMIN_SESSION_STORAGE_KEYS.USER);
-    window.sessionStorage.removeItem(ADMIN_SESSION_STORAGE_KEYS.EXPIRES_AT);
+    if (typeof window === 'undefined') return;
+    if (window.localStorage) {
+      window.localStorage.removeItem(ADMIN_AUTH_STORAGE_KEYS.TOKEN);
+      window.localStorage.removeItem(ADMIN_AUTH_STORAGE_KEYS.USER);
+      window.localStorage.removeItem(ADMIN_AUTH_STORAGE_KEYS.EXPIRES_AT);
+    }
+    if (window.sessionStorage) {
+      for (const key of LEGACY_SESSION_KEYS) {
+        window.sessionStorage.removeItem(key);
+      }
+    }
   } catch {}
 }
 
@@ -297,12 +310,55 @@ function notifyAdminAuthRequired(message: string): void {
   } catch {}
 }
 
-/**
- * Unlocks the Admin / Management console by verifying the entered passphrase
- * against server-side process.env.ADMIN_BOOTSTRAP_SECRET via /api/admin-action.
- * Stores the short-lived HMAC-signed session token strictly in sessionStorage.
- */
-export async function unlockAdminWithPassphrase(passphrase: string): Promise<{
+export async function getAdminAuthConfig(): Promise<{
+  ok: boolean;
+  mode: 'configured' | 'claimed' | 'setup_required';
+  hasSupabaseServiceKey: boolean;
+  error?: string;
+}> {
+  try {
+    const res = await fetch('/api/admin-action', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({ action: 'auth_config', payload: {} }),
+    });
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return {
+        ok: false,
+        mode: 'configured',
+        hasSupabaseServiceKey: false,
+        error: `Admin API endpoint (/api/admin-action) is unreachable (HTTP ${res.status}).`,
+      };
+    }
+    const json = await res.json().catch(() => null);
+    if (!res.ok || !json?.ok) {
+      return {
+        ok: false,
+        mode: 'configured',
+        hasSupabaseServiceKey: false,
+        error: json?.error || `Failed to check admin configuration (HTTP ${res.status}).`,
+      };
+    }
+    return {
+      ok: true,
+      mode: json.mode || 'configured',
+      hasSupabaseServiceKey: Boolean(json.hasSupabaseServiceKey),
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      mode: 'configured',
+      hasSupabaseServiceKey: false,
+      error: err?.message || 'Unable to reach /api/admin-action.',
+    };
+  }
+}
+
+export async function claimAdminPassphrase(passphrase: string): Promise<{
   ok: boolean;
   token?: string;
   expiresAt?: number;
@@ -310,8 +366,78 @@ export async function unlockAdminWithPassphrase(passphrase: string): Promise<{
   error?: string;
 }> {
   const trimmed = passphrase.trim();
+  if (trimmed.length < 6) {
+    return { ok: false, error: 'Please choose an admin password with at least 6 characters.' };
+  }
+
+  try {
+    const res = await fetch('/api/admin-action', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        action: 'claim_admin',
+        payload: { passphrase: trimmed },
+      }),
+    });
+
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return {
+        ok: false,
+        error: `Admin API endpoint (/api/admin-action) returned non-JSON response (${res.status}).`,
+      };
+    }
+
+    const json = await res.json().catch(() => null);
+    if (!res.ok || !json?.ok || !json?.token || !json?.user) {
+      return {
+        ok: false,
+        error: json?.error || `Failed to set admin password (HTTP ${res.status}).`,
+      };
+    }
+
+    const sessionUser: AdminSessionUser = {
+      id: json.user.id,
+      email: json.user.email || 'ops@infinity.store',
+      role: json.user.role || 'super_admin',
+      name: json.user.name || 'Operations Admin',
+      authMethod: 'passphrase',
+    };
+
+    setStoredAdminSession(json.token, sessionUser, json.expiresAt);
+    return {
+      ok: true,
+      token: json.token,
+      expiresAt: json.expiresAt,
+      user: sessionUser,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      error: err?.message || 'Network error while contacting /api/admin-action.',
+    };
+  }
+}
+
+/**
+ * Unlocks the Admin / Management console by verifying the entered password
+ * against server-side process.env.ADMIN_BOOTSTRAP_SECRET (or claimed server hash)
+ * via /api/admin-action, and saves the signed session token in localStorage.
+ */
+export async function unlockAdminWithPassphrase(passphrase: string): Promise<{
+  ok: boolean;
+  token?: string;
+  expiresAt?: number;
+  user?: AdminSessionUser;
+  setupRequired?: boolean;
+  error?: string;
+}> {
+  const trimmed = passphrase.trim();
   if (!trimmed) {
-    return { ok: false, error: 'Please enter the admin unlock passphrase.' };
+    return { ok: false, error: 'Please enter the admin password.' };
   }
 
   try {
@@ -339,6 +465,7 @@ export async function unlockAdminWithPassphrase(passphrase: string): Promise<{
     if (!res.ok || !json?.ok || !json?.token || !json?.user) {
       return {
         ok: false,
+        setupRequired: Boolean(json?.setupRequired),
         error: json?.error || `Failed to unlock admin session (${res.status}).`,
       };
     }
@@ -772,7 +899,7 @@ function setLocal<T>(key: string, data: T): void {
    1. DASHBOARD & AGGREGATED METRICS
    ============================================================ */
 function mapRawAdminProduct(item: any): AdminProduct {
-  const stock = Number(item.stock_quantity ?? item.stock_count ?? item.stockCount ?? 0);
+  const stock = Number(item.stock ?? item.stock_quantity ?? item.stock_count ?? item.stockCount ?? 0);
   const name = item.title || item.name || 'Campus Product';
   const img =
     item.image_url ||
@@ -865,7 +992,7 @@ export async function fetchProducts(onlyActive = true): Promise<AdminProduct[]> 
           filtered = rawProducts.filter((p: any) => p.is_active !== false);
         }
         const mapped: AdminProduct[] = (filtered.length > 0 ? filtered : rawProducts).map((item) => {
-          const stock = Number(item.stock_quantity ?? item.stock_count ?? item.stockCount ?? 0);
+          const stock = Number(item.stock ?? item.stock_quantity ?? item.stock_count ?? item.stockCount ?? 0);
           const name = item.title || item.name || 'Campus Product';
           const img = item.image_url || item.image || 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?auto=format&fit=crop&w=400&q=80';
           return {
@@ -920,7 +1047,7 @@ export async function fetchProducts(onlyActive = true): Promise<AdminProduct[]> 
     if (!error && data && data.length > 0) {
       // Map columns in case schema uses snake_case or camelCase
       const mapped: AdminProduct[] = data.map((item) => {
-        const stock = Number(item.stock_quantity ?? item.stock_count ?? item.stockCount ?? 0);
+        const stock = Number(item.stock ?? item.stock_quantity ?? item.stock_count ?? item.stockCount ?? 0);
         const name = item.title || item.name || 'Campus Product';
         const img = item.image_url || item.image || 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?auto=format&fit=crop&w=400&q=80';
         return {
@@ -1923,7 +2050,8 @@ export async function recordCampusOrder(orderData: {
     created_at: timestamp,
   };
 
-  // 1. Try Supabase insert
+  // 1. Primary path: submit through secure server-side /api/orders (bypasses anon SELECT RLS safely)
+  let serverOrderCreated = false;
   try {
     const subtotal = orderData.items.reduce((sum, it) => sum + (Number(it.price || 0) * Number(it.quantity || 1)), 0);
     const baseDelivery = 15; // 50% Launch Offer discount (standard was 30)
@@ -1945,10 +2073,44 @@ export async function recordCampusOrder(orderData: {
     const subtotalVal = Number(subtotal) || 0;
     const totalVal = Number(total) || 0;
 
-    const { data, error } = await supabase
-      .from('orders')
-      .insert([
+    try {
+      const apiRes = await fetch('/api/orders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({
+          customer_name: fullOrder.customer_name,
+          customer_phone: fullOrder.customer_phone,
+          delivery_zone: fullOrder.delivery_zone,
+          room_details: fullOrder.room_details,
+          delivery_note: sanitizedNotes,
+          payment_method: fullOrder.payment_method || 'COD',
+          items: fullOrder.items,
+          is_whatsapp_verified: true,
+        }),
+      });
+      if (apiRes.ok) {
+        const apiJson = await apiRes.json().catch(() => null);
+        if (apiJson?.ok) {
+          fullOrder.id = apiJson.id || fullOrder.id;
+          fullOrder.order_number = apiJson.order_number || fullOrder.order_number;
+          serverOrderCreated = true;
+        }
+      }
+    } catch {
+      // Fall back to direct anon insert without .select()
+    }
+
+    if (!serverOrderCreated) {
+      const clientUuid =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : undefined;
+
+      // IMPORTANT: Do NOT chain .select() on anon inserts because strict RLS blocks anon SELECT on orders
+      const { error } = await supabase.from('orders').insert([
         {
+          ...(clientUuid ? { id: clientUuid } : {}),
+          order_number: orderId,
           total: totalVal || 0,
           subtotal: subtotalVal || 0,
           total_amount: totalVal || 0,
@@ -1966,37 +2128,31 @@ export async function recordCampusOrder(orderData: {
           status: 'pending',
           payment_method: fullOrder.payment_method || 'COD',
           delivery_zone: fullOrder.delivery_zone || 'Campus',
-          campus_location: fullOrder.room_details ? `${fullOrder.delivery_zone} - Room: ${fullOrder.room_details}` : (fullOrder.delivery_zone || 'Campus'),
-          delivery_note: typeof fullOrder.delivery_address === 'object' ? (fullOrder.delivery_address?.notes || '') : '',
+          campus_location: fullOrder.room_details
+            ? `${fullOrder.delivery_zone} - Room: ${fullOrder.room_details}`
+            : fullOrder.delivery_zone || 'Campus',
+          delivery_note:
+            typeof fullOrder.delivery_address === 'object'
+              ? fullOrder.delivery_address?.notes || ''
+              : '',
           is_whatsapp_verified: true,
         },
-      ])
-      .select();
-
-    if (!error && data && data.length > 0) {
-      const createdId = data[0].id || orderId;
-      // Insert line items snapshot into order_items
-      const lineItems = orderData.items.map((item) => ({
-        order_id: createdId,
-        product_id: item.id || null,
-        product_name_snapshot: item.name,
-        price_snapshot: item.price,
-        quantity: item.quantity,
-        subtotal: item.price * item.quantity,
-      }));
-      await supabase.from('order_items').insert(lineItems);
-
-      // Also log initial status in order_status_history
-      await supabase.from('order_status_history').insert([
-        {
-          id: `hist-${Date.now()}`,
-          order_id: orderId,
-          status: 'Pending',
-          notes: 'Customer placed order via Storefront',
-          created_by: 'Student',
-          created_at: timestamp,
-        },
       ]);
+
+      if (!error && clientUuid) {
+        fullOrder.id = clientUuid;
+        const lineItems = orderData.items.map((item) => ({
+          order_id: clientUuid,
+          product_id: item.id || null,
+          product_name: item.name,
+          product_name_snapshot: item.name,
+          price: item.price,
+          price_snapshot: item.price,
+          quantity: item.quantity,
+          subtotal: item.price * item.quantity,
+        }));
+        await supabase.from('order_items').insert(lineItems);
+      }
     }
   } catch (err) {
     console.warn('Supabase order insert fallback to local:', err);
@@ -2121,73 +2277,91 @@ export async function placeFastOrder(
   };
 
   let newOrder: any = null;
-  const { data, error: orderError } = await supabase
-    .from('orders')
-    .insert([orderPayload])
-    .select()
-    .single();
 
-  if (orderError) {
-    console.warn('Orders insert notice, retrying with core schema fallback:', orderError.message);
-    // Fallback retry function: make sure total, subtotal, and items are never null or omitted, always provide default numbers (0)
-    const minimalPayload = {
-      total: totalVal || 0,
-      subtotal: subtotalVal || 0,
-      total_amount: totalVal || 0,
-      delivery_fee: deliveryFee,
-      handling_fee: handlingFee,
-      items: itemsJSON || [],
-      customer_name: customerData.name || 'Campus Student',
-      customer_phone: customerData.phone || '',
-      delivery_address: deliveryAddress,
-      status: 'pending',
-      payment_method: 'COD',
-      is_whatsapp_verified: true,
-    };
-    const retry = await supabase
-      .from('orders')
-      .insert([minimalPayload])
-      .select()
-      .single();
-
-    if (retry.error) {
-      console.warn('Minimal schema insert also had notice, falling back to local sync:', retry.error.message);
-      newOrder = { id: orderId, ...orderPayload };
-    } else {
-      newOrder = retry.data;
+  // Primary path: secure server-side /api/orders endpoint (writes orders + order_items cleanly under strict RLS)
+  try {
+    const apiRes = await fetch('/api/orders', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        customer_name: cleanName,
+        customer_phone: cleanPhone,
+        delivery_zone: selectedZone,
+        room_details: room,
+        delivery_note: cleanNotes,
+        payment_method: 'COD',
+        items: itemsJSON,
+        is_whatsapp_verified: true,
+      }),
+    });
+    if (apiRes.ok) {
+      const apiJson = await apiRes.json().catch(() => null);
+      if (apiJson?.ok) {
+        newOrder = {
+          id: apiJson.id,
+          order_number: apiJson.order_number || orderId,
+          ...orderPayload,
+        };
+      }
     }
-  } else {
-    newOrder = data;
+  } catch {
+    // Fall back to direct anon insert without .select()
+  }
+
+  if (!newOrder) {
+    const clientUuid =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : undefined;
+
+    const { error: orderError } = await supabase.from('orders').insert([
+      {
+        ...(clientUuid ? { id: clientUuid } : {}),
+        order_number: orderId,
+        ...orderPayload,
+      },
+    ]);
+
+    if (orderError) {
+      console.warn('Orders insert notice, retrying with core schema fallback:', orderError.message);
+      const minimalPayload = {
+        ...(clientUuid ? { id: clientUuid } : {}),
+        total: totalVal || 0,
+        subtotal: subtotalVal || 0,
+        total_amount: totalVal || 0,
+        delivery_fee: deliveryFee,
+        handling_fee: handlingFee,
+        items: itemsJSON || [],
+        customer_name: cleanName,
+        customer_phone: cleanPhone,
+        delivery_address: deliveryAddress,
+        status: 'pending',
+        payment_method: 'COD',
+        is_whatsapp_verified: true,
+      };
+      const retry = await supabase.from('orders').insert([minimalPayload]);
+      if (retry.error) {
+        console.warn('Minimal schema insert also had notice, falling back to local sync:', retry.error.message);
+      }
+    }
+
+    newOrder = { id: clientUuid || orderId, order_number: orderId, ...orderPayload };
+
+    if (cartItems && cartItems.length > 0 && clientUuid) {
+      const items = cartItems.map((item) => ({
+        order_id: clientUuid,
+        product_name_snapshot: item.title || item.name || 'Campus Item',
+        product_name: item.title || item.name || 'Campus Item',
+        quantity: item.quantity,
+        price: item.price,
+        price_snapshot: item.price,
+        subtotal: item.price * item.quantity,
+      }));
+      supabase.from('order_items').insert(items).then(() => {}, () => {});
+    }
   }
 
   const generatedId = newOrder?.order_number || newOrder?.id || orderId;
-
-  // 2. Non-blocking asynchronous sync to 'order_items' (never blocks response)
-  if (cartItems && cartItems.length > 0 && typeof newOrder?.id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(newOrder.id)) {
-    const items = cartItems.map((item) => ({
-      order_id: newOrder.id,
-      product_name_snapshot: item.title || item.name || 'Campus Item',
-      product_name: item.title || item.name || 'Campus Item',
-      quantity: item.quantity,
-      unit_price: item.price,
-      subtotal: item.price * item.quantity,
-    }));
-    supabase.from('order_items').insert(items).then(() => {}, () => {});
-  }
-
-  // 3. Non-blocking status history log
-  if (typeof newOrder?.id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(newOrder.id)) {
-    supabase.from('order_status_history').insert([
-      {
-        id: `hist-${Date.now()}`,
-        order_id: newOrder.id,
-        status: 'preparing',
-        notes: `Order placed. Delivery destination: ${deliveryLocation}`,
-        created_by: 'Campus Student',
-        created_at: now,
-      },
-    ]).then(() => {}, () => {});
-  }
 
   // 4. Maintain local cache so UI, LiveOrdersManager and Customer Orders list reflect it immediately
   const localOrder: AdminOrder = {
@@ -2306,64 +2480,96 @@ export const handleQuickOrder = async ({
     is_whatsapp_verified: true,
   };
 
-  // 2. Direct single-roundtrip insert
-  let { data: order, error: orderError } = await supabase
-    .from('orders')
-    .insert([orderPayload])
-    .select('id, order_number')
-    .single();
+  // 2. Primary path: secure server-side /api/orders route (writes orders + order_items cleanly under strict RLS)
+  let order: { id?: string; order_number?: string } | null = null;
+  const fallbackOrderNum = `INF-${Date.now().toString(36).toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`;
 
-  if (orderError) {
-    console.warn('Orders insert notice, retrying with core schema fallback:', orderError.message);
-    // Fallback retry function: make sure total, subtotal, and items are never null or omitted, always provide default numbers (0)
-    const minimalPayload = {
-      total: totalVal || 0,
-      subtotal: subtotalVal || 0,
-      total_amount: totalVal || 0,
-      delivery_fee: deliveryFee,
-      handling_fee: handlingFee,
-      items: itemsJSON || [],
-      customer_name: formData.fullName,
-      customer_phone: formData.phone,
-      delivery_address: deliveryAddress,
-      status: 'pending',
-      payment_method: 'COD',
-      is_whatsapp_verified: true,
-    };
-    const retry = await supabase
-      .from('orders')
-      .insert([minimalPayload])
-      .select('id, order_number')
-      .single();
-    if (!retry.error && retry.data) {
-      order = retry.data;
-      orderError = null;
+  try {
+    const apiRes = await fetch('/api/orders', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        customer_name: cleanFullName,
+        customer_phone: cleanPhone,
+        delivery_zone: cleanArea,
+        room_details: cleanRoomNo,
+        delivery_note: cleanNotes,
+        payment_method: 'COD',
+        items: itemsJSON,
+        is_whatsapp_verified: true,
+      }),
+    });
+    if (apiRes.ok) {
+      const apiJson = await apiRes.json().catch(() => null);
+      if (apiJson?.ok) {
+        order = { id: apiJson.id, order_number: apiJson.order_number || fallbackOrderNum };
+      }
+    }
+  } catch {
+    // Fall back to direct anon insert without .select()
+  }
+
+  if (!order) {
+    const clientUuid =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : undefined;
+
+    const { error: orderError } = await supabase.from('orders').insert([
+      {
+        ...(clientUuid ? { id: clientUuid } : {}),
+        order_number: fallbackOrderNum,
+        ...orderPayload,
+      },
+    ]);
+
+    if (orderError) {
+      console.warn('Orders insert notice, retrying with core schema fallback:', orderError.message);
+      const minimalPayload = {
+        ...(clientUuid ? { id: clientUuid } : {}),
+        total: totalVal || 0,
+        subtotal: subtotalVal || 0,
+        total_amount: totalVal || 0,
+        delivery_fee: deliveryFee,
+        handling_fee: handlingFee,
+        items: itemsJSON || [],
+        customer_name: cleanFullName,
+        customer_phone: cleanPhone,
+        delivery_address: deliveryAddress,
+        status: 'pending',
+        payment_method: 'COD',
+        is_whatsapp_verified: true,
+      };
+      await supabase.from('orders').insert([minimalPayload]);
+    }
+
+    order = { id: clientUuid || fallbackOrderNum, order_number: fallbackOrderNum };
+
+    if (clientUuid) {
+      const itemsPayload = cartItems.map((item: any) => {
+        const price = item.price !== undefined ? Number(item.price) : Number(item.product?.price ?? 0);
+        const title = item.title || item.name || item.product?.name || 'Campus Item';
+        const quantity = Number(item.quantity || 1);
+        return {
+          order_id: clientUuid,
+          product_name: title,
+          product_name_snapshot: title,
+          quantity,
+          price,
+          price_snapshot: price,
+          subtotal: price * quantity,
+        };
+      });
+
+      supabase
+        .from('order_items')
+        .insert(itemsPayload)
+        .then(() => {}, () => {});
     }
   }
 
-  const generatedId = order?.order_number || order?.id || `INF-${Date.now().toString(36).toUpperCase()}`;
+  const generatedId = order?.order_number || order?.id || fallbackOrderNum;
   const now = new Date().toISOString();
-
-  // 3. Items ko parallel/bulk insert karein
-  if (order?.id) {
-    const itemsPayload = cartItems.map((item: any) => {
-      const price = item.price !== undefined ? item.price : (item.product?.price ?? 0);
-      const title = item.title || item.name || item.product?.name || 'Campus Item';
-      const quantity = item.quantity || 1;
-      return {
-        order_id: order.id,
-        product_name_snapshot: title,
-        quantity,
-        unit_price: price,
-        subtotal: price * quantity,
-      };
-    });
-
-    supabase
-      .from('order_items')
-      .insert(itemsPayload)
-      .then(() => {}, () => {});
-  }
 
   // Maintain local state for instant LiveOrdersManager synchronization
   try {

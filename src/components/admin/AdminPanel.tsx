@@ -58,13 +58,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = () => {
   const [unlockModalReason, setUnlockModalReason] = useState<string | null>(null);
   const [sessionEpoch, setSessionEpoch] = useState(0);
 
-  // Strictly verify signed sessionStorage token or Supabase Auth JWT via /api/admin-action
+  // Strictly verify signed localStorage token or Supabase Auth JWT via /api/admin-action
   useEffect(() => {
     let mounted = true;
 
     const restoreSession = async () => {
       try {
-        // 1. Check short-lived signed passphrase token in sessionStorage first
+        // 1. Check signed admin token persisted in localStorage first
         const storedSession = getStoredAdminSession();
         if (storedSession?.token) {
           const verified = await verifyAdminToken(storedSession.token);
