@@ -38,6 +38,10 @@ import { detectNearestCampusZone, isInsideDeliveryZone } from './utils/geolocati
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { WhatsAppLoginModal } from './components/WhatsAppLoginModal';
 import { useContentProtection } from './hooks/useContentProtection';
+import { TemporaryClosePoster } from './components/TemporaryCloseBanner';
+
+// Set to false when reopening the website to hide the temporary close banner & poster
+const SHOW_TEMPORARY_CLOSE_NOTICE = true;
 
 export type NavigationTab = 'home' | 'wishlist' | 'profile';
 
@@ -927,20 +931,11 @@ function CustomerStorefront() {
     [selectedCategory, categoriesWithLiveCounts]
   );
 
+  const showTemporaryClose = SHOW_TEMPORARY_CLOSE_NOTICE || !isStoreOpen;
+
   return (
     <div className="min-h-screen w-full max-w-full overflow-x-hidden bg-[#FAFAF7] text-[#111111] font-sans antialiased selection:bg-[#0A84FF]/20 selection:text-[#0A84FF] pb-16 sm:pb-0">
-      {/* 0. Prominent Store Closed Top Alert Banner */}
-      {!isStoreOpen && (
-        <div
-          id="store-closed-top-banner"
-          className="sticky top-0 z-50 w-full bg-gradient-to-r from-red-600 via-rose-600 to-red-700 text-white font-black text-xs sm:text-sm py-3 px-4 shadow-xl border-b border-red-800/40 flex items-center justify-center gap-2 text-center select-none"
-        >
-          <span className="text-base sm:text-lg">⚠️</span>
-          <span>Store is Currently Closed — We are not accepting new orders right now. Check back soon!</span>
-        </div>
-      )}
-
-      {/* 1. Header & Navigation */}
+      {/* 1. Header & Navigation (includes sticky scrolling Temporary Close marquee bar when closed) */}
       <Navbar
         selectedZone={selectedZone}
         onOpenZoneSelector={() => setIsZoneModalOpen(true)}
@@ -976,7 +971,11 @@ function CustomerStorefront() {
           setHighlightedProductId(productId);
           scrollToFavourites();
         }}
+        isTemporarilyClosed={showTemporaryClose}
       />
+
+      {/* Scrollable Temporary Close Poster (scrolls naturally with the website content) */}
+      {showTemporaryClose && <TemporaryClosePoster />}
 
       {/* Floating Outside Boundary Lockout Banner */}
       <AnimatePresence>

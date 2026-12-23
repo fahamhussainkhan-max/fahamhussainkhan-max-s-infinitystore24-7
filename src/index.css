@@ -239,3 +239,30 @@ button:active:not(:disabled):not(.no-tap-scale),
   will-change: transform;
 }
 
+/* Smooth continuous horizontal scroll for the Temporary Close announcement banner */
+@keyframes marquee-scroll {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+.animate-marquee-scroll {
+  display: flex;
+  width: max-content;
+  animation: marquee-scroll 24s linear infinite;
+  will-change: transform;
+}
+
+.marquee-wrapper:hover .animate-marquee-scroll {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-marquee-scroll {
+    animation: none;
+    transform: none;
+  }
+}

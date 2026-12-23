@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { CampusZone } from '../types';
 import { useAuth } from '../context/AuthContext';
+import { TemporaryCloseTicker } from './TemporaryCloseBanner';
 
 interface NavbarProps {
   selectedZone: CampusZone;
@@ -38,6 +39,7 @@ interface NavbarProps {
   onSearchChange?: (query: string) => void;
   products?: any[];
   onSelectProduct?: (productId: string) => void;
+  isTemporarilyClosed?: boolean;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -59,6 +61,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   onSearchChange,
   products = [],
   onSelectProduct,
+  isTemporarilyClosed = false,
 }) => {
   const { user: authUser } = useAuth();
   const [isScrolled, setIsScrolled] = useState(false);
@@ -166,13 +169,17 @@ export const Navbar: React.FC<NavbarProps> = ({
       }}
       className="sticky top-0 z-50 w-full max-w-full border-b border-gray-200/80 pointer-events-auto select-none overflow-visible"
     >
-      {/* Top Quick-Delivery pill banner (Clean human aesthetic) */}
-      <div className="w-full bg-[#111111] px-2.5 sm:px-4 h-7.5 sm:h-8 flex items-center justify-center border-b border-neutral-800 overflow-hidden">
-        <div className="inline-flex items-center gap-2 px-3 py-0.5 rounded-full bg-neutral-900 text-[10px] sm:text-xs font-semibold text-neutral-200 border border-neutral-700 max-w-full">
-          <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0 animate-pulse" />
-          <span className="text-white font-bold tracking-wide">⚡ Launch Offer: 50% OFF on Delivery Charges for 1 Month!</span>
+      {/* Top Announcement Bar: scrolling Temporary Close ticker when closed, otherwise launch offer */}
+      {isTemporarilyClosed ? (
+        <TemporaryCloseTicker />
+      ) : (
+        <div className="w-full bg-[#111111] px-2.5 sm:px-4 h-7.5 sm:h-8 flex items-center justify-center border-b border-neutral-800 overflow-hidden">
+          <div className="inline-flex items-center gap-2 px-3 py-0.5 rounded-full bg-neutral-900 text-[10px] sm:text-xs font-semibold text-neutral-200 border border-neutral-700 max-w-full">
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0 animate-pulse" />
+            <span className="text-white font-bold tracking-wide">⚡ Launch Offer: 50% OFF on Delivery Charges for 1 Month!</span>
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Main navigation row (Locked Height h-16 sm:h-18 with zero jitter) */}
       <div className="max-w-6xl mx-auto px-2.5 xs:px-3 sm:px-6 h-16 sm:h-18 flex items-center justify-between gap-2 sm:gap-4 relative">
